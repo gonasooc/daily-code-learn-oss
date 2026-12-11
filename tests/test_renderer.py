@@ -595,6 +595,8 @@ class RendererTests(unittest.TestCase):
 
         markdown = render_markdown(report, "2026-06-28")
 
+        self.assertIn("- 현재 체크아웃 브랜치: `main`", markdown)
+        self.assertNotIn("- 브랜치: `main`", markdown)
         self.assertIn("- 현재 작업 트리 변경: 미포함 (과거 날짜 기준)", markdown)
         self.assertNotIn("- Staged: 0 files", markdown)
 

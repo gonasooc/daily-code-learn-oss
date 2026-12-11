@@ -1,13 +1,18 @@
 import io
+import json
 import os
+import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
+from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import generate
+from lib import __version__
 from lib.collector import ReportCollection
 
 
@@ -505,6 +510,125 @@ class GenerateTests(unittest.TestCase):
 
 def stat_mode(path):
     return os.stat(path).st_mode & 0o777
+
+
+class CliSubprocessTests(unittest.TestCase):
+    REPO_ROOT = os.path.normpath(os.path.join(os.path.dirname(__file__), ".."))
+
+    def _run_cli(self, script_path, args, cwd):
+        env = os.environ.copy()
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        return subprocess.run(
+            [sys.executable, script_path, *args],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=30,
+        )
+
+    def _create_isolated_cli(self, sandbox_dir):
+        shutil.copy2(
+            os.path.join(self.REPO_ROOT, "generate.py"),
+            os.path.join(sandbox_dir, "generate.py"),
+        )
+        shutil.copytree(
+            os.path.join(self.REPO_ROOT, "lib"),
+            os.path.join(sandbox_dir, "lib"),
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+        )
+        os.makedirs(os.path.join(sandbox_dir, "config"), exist_ok=True)
+        return os.path.join(sandbox_dir, "generate.py")
+
+    def test_cli_version_and_invalid_date_exit_codes(self):
+        script_path = os.path.join(self.REPO_ROOT, "generate.py")
+
+        version_res = self._run_cli(script_path, ["--version"], self.REPO_ROOT)
+        self.assertEqual(version_res.returncode, 0)
+        self.assertIn(f"Daily Code Learn {__version__}", version_res.stdout)
+
+        bad_date_res = self._run_cli(
+            script_path,
+            ["--date", "2026-02-30"],
+            self.REPO_ROOT,
+        )
+        self.assertEqual(bad_date_res.returncode, 2)
+        self.assertIn("잘못된 날짜 형식", bad_date_res.stderr)
+
+    def test_cli_subprocess_generates_historical_report_and_enforces_notify_failure(self):
+        local_offset = datetime(2026, 6, 28, 12, 0, 0).astimezone().strftime("%z")
+        timestamp = f"2026-06-28T12:00:00{local_offset}"
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            sandbox_dir = os.path.join(tmp_dir, "cli")
+            os.makedirs(sandbox_dir)
+            script_path = self._create_isolated_cli(sandbox_dir)
+
+            root_dir = os.path.join(tmp_dir, "workspace")
+            repo_dir = os.path.join(root_dir, "demo-app")
+            output_dir = os.path.join(tmp_dir, "reports")
+            os.makedirs(repo_dir)
+            subprocess.run(["git", "init"], cwd=repo_dir, check=True, capture_output=True)
+            with open(os.path.join(repo_dir, "app.py"), "w", encoding="utf-8") as file:
+                file.write("print('cli e2e')\n")
+            subprocess.run(["git", "add", "app.py"], cwd=repo_dir, check=True, capture_output=True)
+            git_env = os.environ.copy()
+            git_env.update({
+                "GIT_AUTHOR_NAME": "Tester",
+                "GIT_AUTHOR_EMAIL": "tester@example.com",
+                "GIT_AUTHOR_DATE": timestamp,
+                "GIT_COMMITTER_NAME": "Tester",
+                "GIT_COMMITTER_EMAIL": "tester@example.com",
+                "GIT_COMMITTER_DATE": timestamp,
+            })
+            subprocess.run(
+                ["git", "commit", "-m", "feat: cli e2e"],
+                cwd=repo_dir,
+                check=True,
+                capture_output=True,
+                env=git_env,
+            )
+
+            with open(
+                os.path.join(sandbox_dir, "config", "profiles.json"),
+                "w",
+                encoding="utf-8",
+            ) as file:
+                json.dump({
+                    "roots": [{
+                        "name": "work",
+                        "path": root_dir,
+                        "maxDepth": 1,
+                        "authorNames": ["Tester"],
+                        "authorEmails": ["tester@example.com"],
+                    }],
+                    "outputDir": output_dir,
+                    "telegram": {"enabled": False},
+                }, file)
+
+            ok_res = self._run_cli(
+                script_path,
+                ["--date", "2026-06-28", "--no-fetch"],
+                sandbox_dir,
+            )
+            self.assertEqual(ok_res.returncode, 0, ok_res.stdout + ok_res.stderr)
+            report_dir = os.path.join(output_dir, "2026-06-28")
+            files = os.listdir(report_dir)
+            self.assertEqual(len(files), 1)
+            report_path = os.path.join(report_dir, files[0])
+            self.assertEqual(stat_mode(report_path), 0o600)
+            with open(report_path, "r", encoding="utf-8") as file:
+                content = file.read()
+            self.assertIn("feat: cli e2e", content)
+            self.assertIn("- 현재 체크아웃 브랜치:", content)
+            self.assertIn("- 현재 작업 트리 변경: 미포함 (과거 날짜 기준)", content)
+
+            notify_res = self._run_cli(
+                script_path,
+                ["--date", "2026-06-28", "--no-fetch", "--notify"],
+                sandbox_dir,
+            )
+            self.assertEqual(notify_res.returncode, 1)
+            self.assertIn("비활성화 상태", notify_res.stdout)
 
 
 if __name__ == "__main__":

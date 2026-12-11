@@ -113,7 +113,12 @@ def render_markdown(report, date):
     # 기본 정보
     lines.append("## 기본 정보")
     lines.append(f"- 저장소: {_inline_code(f'{root_name}/{relative_path}')}")
-    lines.append(f"- 브랜치: {_inline_code(report['branch'])}")
+    branch_label = (
+        "브랜치"
+        if report.get("includes_current_changes", True)
+        else "현재 체크아웃 브랜치"
+    )
+    lines.append(f"- {branch_label}: {_inline_code(report['branch'])}")
     author_names = report.get("author_names")
     if author_names is None and report.get("author_name"):
         author_names = [report["author_name"]]
