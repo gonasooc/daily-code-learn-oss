@@ -192,6 +192,50 @@ class ScannerTests(unittest.TestCase):
             self.assertEqual(results.errors[0]["repo_relative_path"], "removed")
             self.assertIn("root 경로가 없습니다", results.errors[0]["message"])
 
+    @unittest.skipIf(
+        os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+        "non-root POSIX permissions required",
+    )
+    def test_unreadable_subdirectory_preserves_healthy_sibling_repos(self):
+        with tempfile.TemporaryDirectory() as root_path:
+            healthy_direct = os.path.join(root_path, "healthy-app")
+            healthy_nested = os.path.join(root_path, "group", "nested-app")
+            blocked_dir = os.path.join(root_path, "locked-dir")
+            self._make_repo_marker(healthy_direct)
+            self._make_repo_marker(healthy_nested)
+            os.makedirs(blocked_dir)
+            os.chmod(blocked_dir, 0o000)
+            try:
+                scanned_depth1 = scan_repos(root_path, max_depth=1)
+                scanned_depth2 = scan_repos(root_path, max_depth=2)
+                parallel_results = run_parallel_over_repos(
+                    {"roots": [{"name": "work", "path": root_path, "maxDepth": 1}]},
+                    lambda repo_path, _root, progress: (
+                        progress.complete_one(),
+                        repo_path,
+                    )[1],
+                )
+            finally:
+                os.chmod(blocked_dir, 0o700)
+
+            self.assertEqual(list(scanned_depth1), [healthy_direct])
+            self.assertEqual(len(scanned_depth1.errors), 1)
+            self.assertEqual(scanned_depth1.errors[0][0], blocked_dir)
+
+            self.assertEqual(
+                sorted(scanned_depth2),
+                sorted([healthy_direct, healthy_nested]),
+            )
+            self.assertEqual(len(scanned_depth2.errors), 1)
+
+            self.assertEqual(list(parallel_results), [healthy_direct])
+            self.assertEqual(len(parallel_results.errors), 1)
+            self.assertEqual(
+                parallel_results.errors[0]["repo_relative_path"],
+                "locked-dir",
+            )
+            self.assertIn("저장소 탐색 실패", parallel_results.errors[0]["message"])
+
 
 if __name__ == "__main__":
     unittest.main()

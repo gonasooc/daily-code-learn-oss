@@ -28,7 +28,7 @@ Run one terminal command before you finish work, and it scans your configured wo
 - Includes configurable diffs for committed and uncommitted changes.
 - Keeps report names collision-resistant with a readable repository identity and deterministic hash.
 - Detects missed report days with `--check-missed`.
-- Can send generated analysis Markdown to Telegram when enabled.
+- Can send generated analysis Markdown (or raw reports via `--notify`) to Telegram when enabled.
 - Ships Claude Code and Codex skills — `/analyze`, `/dig`, `/publish`, `/scrum` — that turn reports into learning notes, per-project follow-up sessions, and standup summaries.
 
 ## Quickstart
@@ -260,8 +260,12 @@ tree included in a historical report.
 Commit dates use the committer date in the machine's local timezone for
 `--date` filtering, displayed commit time, and missed-day aggregation. Commits
 are newest-first. Multiple `authorEmails` are combined as an OR filter and each
-commit is included only once. The stash ref is excluded so Git's temporary
-stash snapshots do not appear as completed work.
+commit is included only once. Internal Git refs under `refs/stash` and
+`refs/notes/*` are excluded so temporary stash snapshots and Git notes do not
+appear as completed work. When both a main repository and linked worktrees
+sharing the same common Git directory are scanned, commits are collected once
+per common Git directory while staged, unstaged, and untracked changes remain
+per worktree.
 
 When current changes are enabled, staged and unstaged changes include both file
 lists and diffs by default. Untracked files are listed without diffs.
@@ -333,7 +337,9 @@ Behavior:
 
 Git failures are reported with the affected root-relative repository path. A
 fetch, discovery, or collection failure is not treated as normal "no activity":
-the run is marked incomplete and exits non-zero. Reports collected successfully
+the run is marked incomplete and exits non-zero. An unreadable subdirectory
+within a root is reported as a discovery error without skipping healthy sibling
+repositories under the same root. Reports collected successfully
 from other repositories are still written. Use `--verbose` for the additional
 low-level Git diagnostic log.
 
@@ -405,7 +411,11 @@ The analysis prompt template is available at:
 prompts/analyze.md
 ```
 
-Example Claude workflow:
+Note: `prompts/analyze.md` is currently written in Korean for a developer-focused
+learning summary. Edit its language, reader profile, and structure to match your
+own learning goals.
+
+Manual Claude workflow:
 
 ```bash
 claude
@@ -418,7 +428,7 @@ Analyze the reports in reports/2026-03-12 using prompts/analyze.md.
 Save the result as reports/2026-03-12/claude-analysis.md.
 ```
 
-Example Codex workflow:
+Manual Codex workflow:
 
 ```bash
 codex
@@ -430,8 +440,6 @@ Then ask:
 Analyze the reports in reports/2026-03-12 using prompts/analyze.md.
 Save the result as reports/2026-03-12/codex-analysis.md.
 ```
-
-You can edit `prompts/analyze.md` to match your own learning goals.
 
 ## Telegram Notifications
 
@@ -519,7 +527,7 @@ python3 generate.py --doctor
 
 Check that:
 
-- `roots[].path` points to the parent directory that contains your Git repositories
+- `roots[].path` points to a Git repository itself or a parent directory containing your Git repositories
 - `authorEmails` matches the email shown in `git log`
 - the target date has matching commits
 - for today's report, the repository has staged, unstaged, or untracked changes
@@ -572,7 +580,7 @@ need, and remove only the reviewed recovery artifact before retrying.
 ## Project Structure
 
 ```text
-daily-code-learn/
+daily-code-learn-oss/
   generate.py                 # CLI entry point
   lib/
     config.py                 # config loading and CLI argument parsing

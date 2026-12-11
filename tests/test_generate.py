@@ -354,6 +354,50 @@ class GenerateTests(unittest.TestCase):
         self.assertIn("리포트 생성 실패", stdout.getvalue())
         self.assertNotIn("0개 프로젝트 리포트 생성 완료", stdout.getvalue())
 
+    def test_notify_with_no_activity_validates_telegram_configuration(self):
+        empty_reports = ReportCollection([])
+        disabled_stdout = io.StringIO()
+        with patch.object(generate, "collect_reports", return_value=empty_reports), \
+                redirect_stdout(disabled_stdout):
+            disabled_code = generate.generate_reports_for_date(
+                {"outputDir": "./reports", "telegram": {"enabled": False}},
+                "2026-06-28",
+                notify_after_generate=True,
+            )
+
+        self.assertEqual(disabled_code, 1)
+        self.assertIn("비활성화 상태", disabled_stdout.getvalue())
+
+        missing_cred_stdout = io.StringIO()
+        with patch.object(generate, "collect_reports", return_value=empty_reports), \
+                redirect_stdout(missing_cred_stdout):
+            missing_cred_code = generate.generate_reports_for_date(
+                {"outputDir": "./reports", "telegram": {"enabled": True}},
+                "2026-06-28",
+                notify_after_generate=True,
+            )
+
+        self.assertEqual(missing_cred_code, 1)
+        self.assertIn("토큰 또는 chat_id", missing_cred_stdout.getvalue())
+
+        ready_stdout = io.StringIO()
+        with patch.object(generate, "collect_reports", return_value=empty_reports), \
+                redirect_stdout(ready_stdout):
+            ready_code = generate.generate_reports_for_date(
+                {
+                    "outputDir": "./reports",
+                    "telegram": {
+                        "enabled": True,
+                        "bot_token": "tok",
+                        "chat_id": "123",
+                    },
+                },
+                "2026-06-28",
+                notify_after_generate=True,
+            )
+
+        self.assertEqual(ready_code, 0)
+
     def test_runtime_filename_collision_cannot_silently_overwrite(self):
         first = _report("/workspace/first")
         second = _report("/workspace/second")

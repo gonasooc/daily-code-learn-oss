@@ -1,7 +1,9 @@
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
+from datetime import datetime
 from unittest.mock import patch
 
 from lib.git_commands import (
@@ -11,6 +13,7 @@ from lib.git_commands import (
     _chunk_path_groups,
     _filter_diff_excludes,
     _filter_excludes,
+    _git_env,
     _limited_filtered_diff,
     _run_git,
     _run_git_diff,
@@ -255,21 +258,22 @@ class GitCommandIntegrationTests(unittest.TestCase):
         )
 
     def test_committer_date_and_multiple_emails_are_consistent_and_sorted(self):
+        local_offset = datetime(2026, 6, 28, 10, 0, 0).astimezone().strftime("%z")
         with tempfile.TemporaryDirectory() as repo_path:
             self._init_repo(repo_path)
             self._commit(
                 repo_path,
                 "first | subject",
                 "tester+one@example.com",
-                "2020-01-02T10:00:00+0900",
-                "2026-06-28T10:00:00+0900",
+                f"2020-01-02T10:00:00{local_offset}",
+                f"2026-06-28T10:00:00{local_offset}",
             )
             self._commit(
                 repo_path,
                 "second",
                 "tester.two@example.com",
-                "2021-01-02T11:00:00+0900",
-                "2026-06-28T11:00:00+0900",
+                f"2021-01-02T11:00:00{local_offset}",
+                f"2026-06-28T11:00:00{local_offset}",
             )
 
             commits = get_commits_by_author(
@@ -733,8 +737,8 @@ class GitCommandIntegrationTests(unittest.TestCase):
         completed = subprocess.CompletedProcess(
             args=[],
             returncode=0,
-            stdout=f"{decoded_filename}\0",
-            stderr="",
+            stdout=filename + b"\0",
+            stderr=b"",
         )
         with patch(
             "lib.git_commands.subprocess.run",
@@ -743,7 +747,8 @@ class GitCommandIntegrationTests(unittest.TestCase):
             files = get_staged_files("/repo", [])
 
         self.assertEqual([os.fsencode(path) for path in files], [filename])
-        self.assertEqual(run.call_args.kwargs["errors"], "surrogateescape")
+        self.assertNotIn("text", run.call_args.kwargs)
+        self.assertEqual(run.call_args.kwargs["stdin"], subprocess.DEVNULL)
 
         class FakeStdout:
             def __init__(self):
@@ -798,6 +803,151 @@ class GitCommandIntegrationTests(unittest.TestCase):
                 _run_git(directory, ["status", "--short"])
 
             self.assertIn("git status 실패", str(context.exception))
+
+    def test_git_env_strips_telegram_credentials_and_disables_interactive_ssh(self):
+        with patch.dict(
+            os.environ,
+            {
+                "TELEGRAM_BOT_TOKEN": "secret-bot-token",
+                "TELEGRAM_CHAT_ID": "123456",
+            },
+            clear=False,
+        ):
+            os.environ.pop("GIT_SSH_COMMAND", None)
+            env = _git_env()
+
+        self.assertNotIn("TELEGRAM_BOT_TOKEN", env)
+        self.assertNotIn("TELEGRAM_CHAT_ID", env)
+        self.assertEqual(env["GIT_TERMINAL_PROMPT"], "0")
+        self.assertIn("BatchMode=yes", env["GIT_SSH_COMMAND"])
+
+    def test_stash_and_notes_commits_are_excluded_from_commit_collection(self):
+        local_offset = datetime(2026, 6, 28, 12, 0, 0).astimezone().strftime("%z")
+        timestamp = f"2026-06-28T12:00:00{local_offset}"
+        with tempfile.TemporaryDirectory() as repo_path:
+            self._init_repo(repo_path)
+            self._commit(
+                repo_path,
+                "real work commit",
+                "tester@example.com",
+                timestamp,
+                timestamp,
+            )
+            env = os.environ.copy()
+            env.update({
+                "GIT_AUTHOR_NAME": "Test User",
+                "GIT_AUTHOR_EMAIL": "tester@example.com",
+                "GIT_AUTHOR_DATE": timestamp,
+                "GIT_COMMITTER_NAME": "Test User",
+                "GIT_COMMITTER_EMAIL": "tester@example.com",
+                "GIT_COMMITTER_DATE": timestamp,
+            })
+            with open(os.path.join(repo_path, "work.txt"), "a", encoding="utf-8") as file:
+                file.write("stashed line\n")
+            subprocess.run(
+                ["git", "stash", "push", "-m", "temporary wip"],
+                cwd=repo_path,
+                check=True,
+                capture_output=True,
+                env=env,
+            )
+            subprocess.run(
+                ["git", "notes", "add", "-m", "commit note"],
+                cwd=repo_path,
+                check=True,
+                capture_output=True,
+                env=env,
+            )
+
+            commits = get_commits_by_author(
+                repo_path,
+                ["tester@example.com"],
+                "2026-06-28",
+            )
+            dates = get_commit_dates_by_author(
+                repo_path,
+                ["tester@example.com"],
+                "2026-06-28",
+                "2026-06-28",
+            )
+
+            self.assertEqual([c["subject"] for c in commits], ["real work commit"])
+            self.assertEqual(dates, {"2026-06-28": 1})
+
+    def test_file_to_directory_typechange_cannot_leak_excluded_descendant_in_diff(self):
+        with tempfile.TemporaryDirectory() as repo_path:
+            self._init_repo(repo_path)
+            with open(os.path.join(repo_path, "target"), "w", encoding="utf-8") as file:
+                file.write("plain file\n")
+            with open(os.path.join(repo_path, ".env"), "w", encoding="utf-8") as file:
+                file.write("TOP_SECRET=do-not-leak-rename\n")
+            subprocess.run(
+                ["git", "add", "target", ".env"],
+                cwd=repo_path,
+                check=True,
+                capture_output=True,
+            )
+            subprocess.run(
+                ["git", "commit", "-m", "initial"],
+                cwd=repo_path,
+                check=True,
+                capture_output=True,
+            )
+
+            # Replace file `target` with directory `target/` containing both
+            # an excluded `.env` and a renamed file originally from `.env`.
+            os.remove(os.path.join(repo_path, "target"))
+            os.makedirs(os.path.join(repo_path, "target"))
+            with open(os.path.join(repo_path, "target", ".env"), "w", encoding="utf-8") as file:
+                file.write("DIRECT_SECRET=do-not-leak-direct\n")
+            shutil.move(
+                os.path.join(repo_path, ".env"),
+                os.path.join(repo_path, "target", "moved.txt"),
+            )
+            with open(os.path.join(repo_path, "target", "safe.txt"), "w", encoding="utf-8") as file:
+                file.write("safe content\n")
+            subprocess.run(
+                ["git", "add", "-A"],
+                cwd=repo_path,
+                check=True,
+                capture_output=True,
+            )
+
+            diff, truncated, omitted = get_staged_diff_limited(
+                repo_path,
+                [],
+                max_lines=200,
+            )
+
+            self.assertIn("safe content", diff)
+            self.assertNotIn("DIRECT_SECRET", diff)
+            self.assertNotIn("TOP_SECRET", diff)
+            self.assertFalse(truncated)
+            self.assertEqual(omitted, 0)
+
+    @unittest.skipIf(os.name == "nt", "carriage return filenames are POSIX-only")
+    def test_carriage_return_filename_is_preserved_in_file_list_and_diff(self):
+        with tempfile.TemporaryDirectory() as repo_path:
+            self._init_repo(repo_path)
+            cr_name = "line\rreturn.txt"
+            with open(os.path.join(repo_path, cr_name), "w", encoding="utf-8") as file:
+                file.write("cr payload\n")
+            subprocess.run(
+                ["git", "add", cr_name],
+                cwd=repo_path,
+                check=True,
+                capture_output=True,
+            )
+
+            self.assertEqual(get_staged_files(repo_path, []), [cr_name])
+            diff, truncated, omitted = get_staged_diff_limited(
+                repo_path,
+                [],
+                max_lines=100,
+            )
+            self.assertIn("+cr payload", diff)
+            self.assertFalse(truncated)
+            self.assertEqual(omitted, 0)
 
 
 if __name__ == "__main__":

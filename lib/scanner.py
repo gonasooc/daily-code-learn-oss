@@ -1,4 +1,13 @@
 import os
+import stat
+
+
+class ScannedRepos(list):
+    """List-compatible scan results carrying partial directory traversal errors."""
+
+    def __init__(self, values=(), errors=None):
+        super().__init__(values)
+        self.errors = list(errors or [])
 
 
 def get_path_identity(path):
@@ -20,10 +29,22 @@ def get_directory_ancestor_identities(path):
     return identities
 
 
+def _probe_git_repo(path):
+    """Recognize regular repositories and linked worktrees, surfacing OSErrors."""
+    git_entry = os.path.join(path, ".git")
+    try:
+        info = os.stat(git_entry, follow_symlinks=True)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    return stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)
+
+
 def _is_git_repo(path):
     """Recognize regular repositories and linked worktrees."""
-    git_entry = os.path.join(path, ".git")
-    return os.path.isdir(git_entry) or os.path.isfile(git_entry)
+    try:
+        return _probe_git_repo(path)
+    except OSError:
+        return False
 
 
 def scan_repos(root_path, max_depth=1):
@@ -31,22 +52,29 @@ def scan_repos(root_path, max_depth=1):
 
     Depth 1 means direct children, preserving the original behavior. Once a
     repository is found its contents are not traversed, which prevents nested
-    dependencies from being treated as workspace repositories.
+    dependencies from being treated as workspace repositories. Unreadable
+    subdirectories are recorded on the returned ``ScannedRepos.errors`` list
+    so healthy sibling repositories under the same root are still discovered.
     """
     repos = []
+    scan_errors = []
     if not os.path.isdir(root_path) or max_depth < 1:
-        return repos
+        return ScannedRepos()
 
     root_path = os.path.abspath(root_path)
-    if _is_git_repo(root_path):
-        return [root_path]
+    try:
+        if _probe_git_repo(root_path):
+            return ScannedRepos([root_path])
+    except OSError as error:
+        return ScannedRepos(errors=[(root_path, error)])
 
-    def _raise_walk_error(error):
-        raise error
+    def _record_walk_error(error):
+        error_path = getattr(error, "filename", None) or root_path
+        scan_errors.append((error_path, error))
 
     for current_path, dir_names, _file_names in os.walk(
         root_path,
-        onerror=_raise_walk_error,
+        onerror=_record_walk_error,
     ):
         relative = os.path.relpath(current_path, root_path)
         current_depth = 0 if relative == "." else len(relative.split(os.sep))
@@ -55,14 +83,20 @@ def scan_repos(root_path, max_depth=1):
             dir_names[:] = []
             continue
 
+        can_descend = (current_depth + 1) < max_depth
         kept_dirs = []
         for name in sorted(dir_names):
             if name == ".git":
                 continue
             full_path = os.path.join(current_path, name)
-            if _is_git_repo(full_path):
+            try:
+                is_repo = _probe_git_repo(full_path)
+            except OSError as error:
+                scan_errors.append((full_path, error))
+                continue
+            if is_repo:
                 repos.append(full_path)
-            else:
+            elif can_descend:
                 kept_dirs.append(name)
         dir_names[:] = kept_dirs
 
@@ -76,6 +110,10 @@ def scan_repos(root_path, max_depth=1):
         ),
     )
     for repo_path in ordered_repos:
-        identity = get_path_identity(repo_path)
+        try:
+            identity = get_path_identity(repo_path)
+        except OSError as error:
+            scan_errors.append((repo_path, error))
+            continue
         unique_repos.setdefault(identity, repo_path)
-    return list(unique_repos.values())
+    return ScannedRepos(unique_repos.values(), errors=scan_errors)

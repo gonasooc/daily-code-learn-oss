@@ -9,11 +9,13 @@ from lib.git_commands import (
     get_current_branch,
     get_commits_by_author,
     get_commit_diff_limited,
+    get_git_common_dir_identity,
     get_staged_diff_limited,
     get_staged_files,
     get_unstaged_diff_limited,
     get_unstaged_files,
     get_untracked_files,
+    is_main_worktree,
 )
 from lib.parallel import get_repo_relative_path, run_parallel_over_repos
 
@@ -81,6 +83,34 @@ def collect_reports(config, target_date, include_current_changes=None):
 
     fetch_warnings = []
     warning_lock = threading.Lock()
+    fetch_events = {}
+    fetch_lock = threading.Lock()
+
+    def _safe_common_dir_identity(repo_path):
+        try:
+            return get_git_common_dir_identity(repo_path)
+        except (OSError, GitCommandError):
+            return ("path", repo_path)
+
+    def _fetch_shared_once(repo_path, common_id):
+        with fetch_lock:
+            event = fetch_events.get(common_id)
+            if event is None:
+                event = threading.Event()
+                fetch_events[common_id] = event
+                is_owner = True
+            else:
+                is_owner = False
+
+        if is_owner:
+            try:
+                fetch(repo_path)
+            finally:
+                event.set()
+            return True
+
+        event.wait()
+        return False
 
     def _process_repo(repo_path, root, progress):
         """단일 저장소를 처리하여 리포트 딕셔너리를 반환한다. 데이터 없으면 None."""
@@ -89,10 +119,12 @@ def collect_reports(config, target_date, include_current_changes=None):
         relative_path = get_repo_relative_path(repo_path, root)
         author_names = root.get("authorNames", [])
         author_emails = root.get("authorEmails", [])
+        common_dir_identity = _safe_common_dir_identity(repo_path)
+        main_worktree = is_main_worktree(repo_path)
 
         progress.update(relative_path, "fetching")
         try:
-            fetch(repo_path)
+            _fetch_shared_once(repo_path, common_dir_identity)
         except GitCommandError as error:
             with warning_lock:
                 fetch_warnings.append({
@@ -174,11 +206,47 @@ def collect_reports(config, target_date, include_current_changes=None):
             "unstaged_diff_truncated": unstaged_diff_truncated,
             "staged_diff_omitted_lines": staged_diff_omitted_lines,
             "unstaged_diff_omitted_lines": unstaged_diff_omitted_lines,
+            "_common_dir_identity": common_dir_identity,
+            "_is_main_worktree": main_worktree,
         }
 
     parallel_results = run_parallel_over_repos(config, _process_repo)
-    reports = ReportCollection(
+
+    # Deduplicate commits across linked worktrees sharing a common Git dir in
+    # deterministic order (main worktree first, then root/relative path),
+    # while keeping worktree-local uncommitted changes on each worktree.
+    deduplicated_reports = []
+    seen_commits = set()
+    ordered_raw = sorted(
         parallel_results,
+        key=lambda r: (
+            not r.get("_is_main_worktree", True),
+            r["root_name"],
+            r["repo_relative_path"],
+        ),
+    )
+    for report in ordered_raw:
+        common_id = report.pop("_common_dir_identity", ("path", report["repo_path"]))
+        report.pop("_is_main_worktree", None)
+        unique_commits = []
+        for commit in report["commits"]:
+            commit_key = (common_id, commit["hash"])
+            if commit_key in seen_commits:
+                continue
+            seen_commits.add(commit_key)
+            unique_commits.append(commit)
+        report["commits"] = unique_commits
+        if (
+            not report["commits"]
+            and not report["staged_files"]
+            and not report["unstaged_files"]
+            and not report.get("untracked_files", [])
+        ):
+            continue
+        deduplicated_reports.append(report)
+
+    reports = ReportCollection(
+        deduplicated_reports,
         warnings=sorted(
             fetch_warnings,
             key=lambda item: (item["root_name"], item["repo_relative_path"]),

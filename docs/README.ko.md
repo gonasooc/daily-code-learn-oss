@@ -225,7 +225,7 @@ diff 블록을 뺀다.
 
 다음 중 하나라도 해당하면 해당 프로젝트의 리포트가 생성된다.
 
-- 해당 날짜에 커밋이 1개 이상
+- 해당 날짜에 설정한 `authorEmails`와 일치하는 커밋이 1개 이상
 - 현재 변경 포함 상태에서 staged 변경이 1개 이상
 - 현재 변경 포함 상태에서 unstaged 변경이 1개 이상
 - 현재 변경 포함 상태에서 untracked 파일이 1개 이상
@@ -238,8 +238,11 @@ diff 블록을 뺀다.
 커밋 날짜는 실행 머신의 로컬 시간대 기준 committer date로 통일한다. 이
 기준을 `--date` 필터, 리포트 표시 시간, 누락일 집계에 모두 사용하며 최신
 커밋부터 출력한다. 여러 `authorEmails`는 OR 조건으로 한 번에 결합하고 같은
-커밋은 한 번만 포함한다. stash ref는 제외하여 Git이 만든 임시 stash 스냅샷이
-완료한 업무 커밋으로 표시되지 않게 한다.
+커밋은 한 번만 포함한다. `refs/stash`와 `refs/notes/*` 같은 내부 ref는 커밋
+집계에서 제외하여 임시 stash 스냅샷이나 Git notes가 완료한 업무 커밋으로
+표시되지 않게 한다. 같은 공통 Git 디렉터리를 공유하는 메인 저장소와 연결
+worktree가 함께 탐색된 경우 커밋 이력은 공통 저장소 기준으로 한 번만 집계하고,
+staged/unstaged/untracked 작업 트리 변경은 각 worktree별로 수집한다.
 
 현재 변경을 포함할 때 staged/unstaged 변경은 기본적으로 파일 목록과 diff가
 함께 출력되고, untracked 파일은 파일 목록만 출력된다.
@@ -296,7 +299,7 @@ $ python3 generate.py --check-missed --days 14
 2. 2026-03-05: 프로젝트 2개, 커밋 4건
   프로젝트: work/api-server, personal/daily-code-learn
 
-번호를 입력하거나 날짜(YYYY-MM-DD)를 직접 입력하세요. 취소하려면 Enter/q/quit
+번호를 입력하거나 날짜(YYYY-MM-DD)를 직접 입력하세요. 취소하려면 Enter/q
 > 2
 선택한 날짜: 2026-03-05
 
@@ -325,7 +328,9 @@ $ python3 generate.py
 
 Git 실패는 영향을 받은 root 기준 상대 저장소 경로와 함께 출력한다. fetch,
 탐색 또는 수집 실패를 정상적인 "작업 없음"으로 처리하지 않고, 해당 실행을
-불완전 상태로 표시해 0이 아닌 코드로 종료한다. 다른 저장소에서 정상 수집한
+불완전 상태로 표시해 0이 아닌 코드로 종료한다. root 아래 일부 하위 디렉터리에서
+권한 오류가 나도 해당 경로만 오류로 기록하고 같은 root의 정상 저장소 탐색은 계속
+유지한다. 다른 저장소에서 정상 수집한
 리포트는 그대로 저장한다. 추가 저수준 Git 진단 로그는 `--verbose`로 확인한다.
 
 | 종료 코드 | 의미 |
@@ -395,7 +400,7 @@ python3 -m lib.scrum --date 2026-09-14
 
 대안 비교는 학습 가치가 있을 때만 작성한다. 단순 반복 작업, 설정값 변경, 이미지/문구 수정, diff 없는 변경은 `작업 커버리지` 표에 남기고 상세 분석에서 제외한다.
 
-### Claude
+### Claude (직접 프롬프트)
 
 ```bash
 claude
@@ -403,7 +408,7 @@ claude
 > reports/2026-03-12 폴더의 리포트를 prompts/analyze.md 기준으로 분석하고 저장 파일은 reports/2026-03-12/claude-analysis.md로 지정해줘
 ```
 
-### Codex
+### Codex (직접 프롬프트)
 
 ```bash
 codex
@@ -507,7 +512,7 @@ python3 generate.py --init
 python3 generate.py --doctor
 ```
 
-- root 경로가 실제 git 저장소들의 상위 디렉토리인지 확인한다.
+- root 경로가 실제 git 저장소 자체이거나 저장소들의 상위 디렉터리인지 확인한다.
 - `authorEmails`가 `git log`에 찍힌 이메일과 같은지 확인한다.
 - 대상 날짜에 설정한 작성자의 커밋이 있는지 확인한다.
 - 오늘 리포트라면 staged, unstaged, untracked 변경이 있는지 확인한다.
@@ -557,7 +562,7 @@ chmod 700 reports/2026-03-12
 ## 파일 구조
 
 ```
-daily-code-learn/
+daily-code-learn-oss/
   generate.py                 # CLI 진입점
   lib/
     config.py                 # 설정 로드 + CLI 인자 파싱

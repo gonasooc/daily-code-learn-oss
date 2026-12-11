@@ -46,6 +46,17 @@ def _print_collection_issues(warnings, errors, config=None):
         print(red(f"  [오류] {label}: {message}"))
 
 
+def _check_notify_configuration(config):
+    telegram = config.get("telegram", {})
+    if not telegram.get("enabled", False):
+        print(yellow("[텔레그램] 비활성화 상태라 전송할 수 없습니다."))
+        return False
+    if not telegram.get("bot_token") or not telegram.get("chat_id"):
+        print(yellow("[텔레그램] 토큰 또는 chat_id가 설정되지 않았습니다. 전송을 건너뜁니다."))
+        return False
+    return True
+
+
 def generate_reports_for_date(
     config,
     date,
@@ -68,7 +79,10 @@ def generate_reports_for_date(
         else:
             print(yellow(f"[{date}] 작업 이력이 있는 저장소가 없습니다."))
         _print_collection_issues(warnings, errors, config)
-        return 1 if has_collection_issues else 0
+        notify_config_failed = (
+            notify_after_generate and not _check_notify_configuration(config)
+        )
+        return 1 if (has_collection_issues or notify_config_failed) else 0
 
     written_paths = []
     write_errors = []

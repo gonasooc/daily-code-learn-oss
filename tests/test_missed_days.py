@@ -383,6 +383,64 @@ class MissedDaysErrorHandlingTests(unittest.TestCase):
             self.assertEqual(result["missed_days"], [])
             self.assertTrue(result["activity_days"][0]["has_report"])
 
+    def test_linked_worktree_does_not_double_count_missed_day_commits(self):
+        import subprocess
+        from datetime import datetime
+
+        local_offset = datetime(2026, 6, 28, 12, 0, 0).astimezone().strftime("%z")
+        timestamp = f"2026-06-28T12:00:00{local_offset}"
+        with tempfile.TemporaryDirectory() as directory:
+            root_dir = os.path.join(directory, "repos")
+            output_dir = os.path.join(directory, "reports")
+            main_repo = os.path.join(root_dir, "main-app")
+            linked_wt = os.path.join(root_dir, "linked-app")
+            os.makedirs(main_repo)
+            subprocess.run(["git", "init"], cwd=main_repo, check=True, capture_output=True)
+            with open(os.path.join(main_repo, "a.py"), "w", encoding="utf-8") as file:
+                file.write("x = 1\n")
+            subprocess.run(["git", "add", "a.py"], cwd=main_repo, check=True, capture_output=True)
+            env = os.environ.copy()
+            env.update({
+                "GIT_AUTHOR_NAME": "Tester",
+                "GIT_AUTHOR_EMAIL": "dev@example.com",
+                "GIT_AUTHOR_DATE": timestamp,
+                "GIT_COMMITTER_NAME": "Tester",
+                "GIT_COMMITTER_EMAIL": "dev@example.com",
+                "GIT_COMMITTER_DATE": timestamp,
+            })
+            subprocess.run(
+                ["git", "commit", "-m", "shared commit"],
+                cwd=main_repo,
+                check=True,
+                capture_output=True,
+                env=env,
+            )
+            subprocess.run(
+                ["git", "worktree", "add", "-b", "feature/wt", linked_wt],
+                cwd=main_repo,
+                check=True,
+                capture_output=True,
+            )
+
+            config = {
+                "outputDir": output_dir,
+                "roots": [{
+                    "name": "work",
+                    "path": root_dir,
+                    "authorEmails": ["dev@example.com"],
+                }],
+            }
+            with patch("lib.missed_days.fetch") as fetch_mock:
+                result = collect_missed_days(config, days=3, today=date(2026, 6, 29))
+
+            self.assertEqual(fetch_mock.call_count, 1)
+            self.assertEqual(len(result["missed_days"]), 1)
+            entry = result["missed_days"][0]
+            self.assertEqual(entry["date"], "2026-06-28")
+            self.assertEqual(entry["project_count"], 1)
+            self.assertEqual(entry["commit_count"], 1)
+            self.assertEqual(entry["project_names"], ["work/main-app"])
+
 
 if __name__ == "__main__":
     unittest.main()

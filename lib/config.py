@@ -461,6 +461,13 @@ def run_doctor():
                     ))
                     has_error = True
                 else:
+                    for error_path, scan_error in getattr(repo_paths, "errors", []):
+                        print(red(
+                            f"- [{label}] 저장소 탐색 실패 "
+                            f"({safe_terminal_text(error_path)}): "
+                            f"{safe_terminal_text(scan_error)}"
+                        ))
+                        has_error = True
                     valid_repo_count = 0
                     for repo_path in repo_paths:
                         try:

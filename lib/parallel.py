@@ -68,6 +68,13 @@ def collect_repo_tasks(config):
                 "message": f"저장소 탐색 실패: {error}",
             })
             continue
+        for error_path, scan_error in getattr(repo_paths, "errors", []):
+            errors.append({
+                "repo_path": error_path,
+                "repo_relative_path": get_repo_relative_path(error_path, root),
+                "root_name": root.get("name", "(unknown)"),
+                "message": f"저장소 탐색 실패: {scan_error}",
+            })
         for repo_path in repo_paths:
             try:
                 repository_identity = get_path_identity(repo_path)

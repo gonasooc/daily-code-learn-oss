@@ -10,6 +10,7 @@ import tempfile
 import threading
 
 from lib.colors import safe_terminal_text
+from lib.scanner import get_path_identity
 
 logger = logging.getLogger(__name__)
 
@@ -18,6 +19,15 @@ DEFAULT_MAX_DIFF_BYTES = 2 * 1024 * 1024
 DIFF_READ_CHUNK_SIZE = 64 * 1024
 MAX_PATHS_PER_DIFF_COMMAND = 256
 MAX_PATHSPEC_BYTES_PER_DIFF_COMMAND = 32 * 1024
+DEFAULT_LOG_REV_ARGS = (
+    "--exclude=refs/stash",
+    "--exclude=refs/notes/*",
+    "--all",
+)
+_REDACTED_GIT_ENV_VARS = (
+    "TELEGRAM_BOT_TOKEN",
+    "TELEGRAM_CHAT_ID",
+)
 
 
 class GitCommandError(RuntimeError):
@@ -75,12 +85,22 @@ def _git_command(repo_path, args):
 
 def _git_env():
     env = os.environ.copy()
+    # Never inherit notification credentials into Git or its child helpers.
+    for key in _REDACTED_GIT_ENV_VARS:
+        env.pop(key, None)
     # shortstat parsing and user-facing diagnostics must not depend on locale.
     env["LC_ALL"] = "C"
     # A daily report command must fail predictably instead of blocking for
     # interactive credentials in one of many repositories.
     env["GIT_TERMINAL_PROMPT"] = "0"
+    env.setdefault("GIT_SSH_COMMAND", "ssh -o BatchMode=yes")
     return env
+
+
+def _decode_git_bytes(value):
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="surrogateescape")
+    return str(value)
 
 
 def _run_git(repo_path, args):
@@ -90,6 +110,7 @@ def _run_git(repo_path, args):
         result = subprocess.run(
             _git_command(repo_path, args),
             capture_output=True,
+            stdin=subprocess.DEVNULL,
             text=True,
             encoding="utf-8",
             errors="surrogateescape",
@@ -120,6 +141,43 @@ def _run_git(repo_path, args):
         raise GitCommandError(repo_path, command_name, detail)
 
     return result.stdout.rstrip("\n")
+
+
+def _run_git_raw(repo_path, args):
+    """Run Git in binary mode so NUL-delimited paths keep literal CR/LF bytes."""
+    command_name = args[0] if args else "command"
+    try:
+        result = subprocess.run(
+            _git_command(repo_path, args),
+            capture_output=True,
+            stdin=subprocess.DEVNULL,
+            timeout=GIT_TIMEOUT_SECONDS,
+            env=_git_env(),
+        )
+    except subprocess.TimeoutExpired as e:
+        raise GitCommandError(
+            repo_path,
+            command_name,
+            f"{GIT_TIMEOUT_SECONDS}초 시간 제한 초과",
+        ) from e
+    except (OSError, UnicodeError) as e:
+        raise GitCommandError(
+            repo_path,
+            command_name,
+            _sanitize_error(str(e)),
+        ) from e
+
+    if result.returncode != 0:
+        detail = _sanitize_error(_decode_git_bytes(result.stderr))
+        logger.debug(
+            "git %s failed in %s: %s",
+            command_name,
+            safe_terminal_text(repo_path),
+            detail,
+        )
+        raise GitCommandError(repo_path, command_name, detail)
+
+    return _decode_git_bytes(result.stdout)
 
 
 def _normalize_path(path):
@@ -236,11 +294,13 @@ def _run_git_diff(
     max_bytes=DEFAULT_MAX_DIFF_BYTES,
     marker_max_lines=None,
     marker_max_bytes=None,
+    excluded_paths=None,
 ):
     """Stream a diff within line/byte limits after path filtering."""
     command_name = args[0] if args else "diff"
     timed_out = threading.Event()
     stopped_reason = None
+    blocked_paths = set(excluded_paths or ())
 
     try:
         with tempfile.TemporaryFile(
@@ -250,6 +310,7 @@ def _run_git_diff(
         ) as stderr_file:
             process = subprocess.Popen(
                 _git_command(repo_path, args),
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=stderr_file,
                 text=True,
@@ -285,7 +346,8 @@ def _run_git_diff(
                     if at_line_start and fragment.startswith("diff --git"):
                         paths = _diff_paths_from_header(fragment.rstrip("\n"))
                         skip_file = any(
-                            _is_excluded(path, excludes, include_sensitive_files)
+                            path in blocked_paths
+                            or _is_excluded(path, excludes, include_sensitive_files)
                             for path in paths
                         )
                     if skip_file:
@@ -388,6 +450,14 @@ def _parse_name_status_z(output):
     return changes
 
 
+class _SafePathGroups(list):
+    """List of allowed path groups carrying paths from excluded changes."""
+
+    def __init__(self, values=(), blocked_paths=()):
+        super().__init__(values)
+        self.blocked_paths = set(blocked_paths)
+
+
 def _safe_changed_path_groups(
     repo_path,
     metadata_args,
@@ -398,16 +468,18 @@ def _safe_changed_path_groups(
     if include_sensitive_files and not excludes:
         return None
 
-    output = _run_git(repo_path, metadata_args)
+    output = _run_git_raw(repo_path, metadata_args)
     safe_groups = []
+    blocked_paths = set()
     for paths in _parse_name_status_z(output):
         if any(
             _is_excluded(path, excludes, include_sensitive_files)
             for path in paths
         ):
+            blocked_paths.update(paths)
             continue
         safe_groups.append(paths)
-    return safe_groups
+    return _SafePathGroups(safe_groups, blocked_paths=blocked_paths)
 
 
 def _safe_changed_paths(
@@ -476,6 +548,7 @@ def _limited_filtered_diff(
         excludes,
         include_sensitive_files,
     )
+    blocked_paths = getattr(safe_groups, "blocked_paths", ())
     if safe_groups == []:
         return "", False, 0
 
@@ -506,17 +579,19 @@ def _limited_filtered_diff(
             else 0
         )
 
-        # Paths were filtered from NUL-delimited metadata, so header parsing is
-        # no longer part of the security boundary for this streamed patch.
+        # Keep header-level exclusion active as a second defense layer:
+        # literal pathspecs can still match directory descendants when a path
+        # transitions between a file and a directory.
         diff, truncated, omitted = _run_git_diff(
             repo_path,
             chunk_args,
-            [],
+            excludes,
             remaining_lines,
-            include_sensitive_files=True,
+            include_sensitive_files=include_sensitive_files,
             max_bytes=remaining_bytes,
             marker_max_lines=max_lines,
             marker_max_bytes=max_bytes,
+            excluded_paths=blocked_paths,
         )
         if diff:
             parts.append(diff)
@@ -542,6 +617,28 @@ def fetch(repo_path):
     _run_git(repo_path, ["fetch", "--quiet"])
 
 
+def is_main_worktree(repo_path):
+    """Return True when repo_path has a `.git` directory rather than a gitfile."""
+    return os.path.isdir(os.path.join(repo_path, ".git"))
+
+
+def get_git_common_dir_identity(repo_path):
+    """Return a stable filesystem identity for the repository's shared Git dir.
+
+    Regular repositories resolve directly via their `.git` directory without
+    spawning Git. Linked worktrees resolve via `git rev-parse --git-common-dir`
+    so multiple worktrees of the same repository share one identity.
+    """
+    git_entry = os.path.join(repo_path, ".git")
+    if os.path.isdir(git_entry):
+        return get_path_identity(git_entry)
+
+    common_dir = _run_git(repo_path, ["rev-parse", "--git-common-dir"])
+    if not os.path.isabs(common_dir):
+        common_dir = os.path.join(repo_path, common_dir)
+    return get_path_identity(common_dir)
+
+
 def validate_worktree(repo_path):
     """Raise when a discovered `.git` marker is not a usable worktree."""
     result = _run_git(repo_path, ["rev-parse", "--is-inside-work-tree"])
@@ -562,8 +659,7 @@ def get_commits_by_author(repo_path, author_emails, date):
     allowed_emails = {email.strip().casefold() for email in author_emails}
     output = _run_git(repo_path, [
         "log",
-        "--exclude=refs/stash",
-        "--all",
+        *DEFAULT_LOG_REV_ARGS,
         f"--since-as-filter={date} 00:00:00",
         f"--until={date} 23:59:59",
         "--pretty=format:%H%x00%cd%x00%ct%x00%ae%x00%s",
@@ -642,8 +738,7 @@ def get_commit_dates_by_author(repo_path, author_emails, start_date, end_date):
     allowed_emails = {email.strip().casefold() for email in author_emails}
     output = _run_git(repo_path, [
         "log",
-        "--exclude=refs/stash",
-        "--all",
+        *DEFAULT_LOG_REV_ARGS,
         f"--since-as-filter={start_date} 00:00:00",
         f"--until={end_date} 23:59:59",
         "--pretty=format:%H%x00%cd%x00%ae",
@@ -777,7 +872,7 @@ def _split_nul_paths(output):
 
 
 def get_staged_files(repo_path, excludes, include_sensitive_files=False):
-    output = _run_git(repo_path, ["diff", "--cached", "--name-only", "-z"])
+    output = _run_git_raw(repo_path, ["diff", "--cached", "--name-only", "-z"])
     return _filter_excludes(
         _split_nul_paths(output),
         excludes,
@@ -786,7 +881,7 @@ def get_staged_files(repo_path, excludes, include_sensitive_files=False):
 
 
 def get_unstaged_files(repo_path, excludes, include_sensitive_files=False):
-    output = _run_git(repo_path, ["diff", "--name-only", "-z"])
+    output = _run_git_raw(repo_path, ["diff", "--name-only", "-z"])
     return _filter_excludes(
         _split_nul_paths(output),
         excludes,
@@ -795,7 +890,7 @@ def get_unstaged_files(repo_path, excludes, include_sensitive_files=False):
 
 
 def get_untracked_files(repo_path, excludes, include_sensitive_files=False):
-    output = _run_git(
+    output = _run_git_raw(
         repo_path,
         ["ls-files", "--others", "--exclude-standard", "-z"],
     )

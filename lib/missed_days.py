@@ -4,7 +4,13 @@ import stat
 import threading
 from datetime import datetime, timedelta
 
-from lib.git_commands import GitCommandError, fetch, get_commit_dates_by_author
+from lib.git_commands import (
+    GitCommandError,
+    fetch,
+    get_commit_dates_by_author,
+    get_git_common_dir_identity,
+    is_main_worktree,
+)
 from lib.colors import green, yellow, red, cyan, dim, bold, safe_terminal_text
 from lib.parallel import get_repo_relative_path, run_parallel_over_repos
 
@@ -116,15 +122,45 @@ def collect_missed_days(config, days, today=None):
     activity_by_date = {}
     fetch_warnings = []
     warning_lock = threading.Lock()
+    fetch_events = {}
+    fetch_lock = threading.Lock()
+
+    def _safe_common_dir_identity(repo_path):
+        try:
+            return get_git_common_dir_identity(repo_path)
+        except (OSError, GitCommandError):
+            return ("path", repo_path)
+
+    def _fetch_shared_once(repo_path, common_id):
+        with fetch_lock:
+            event = fetch_events.get(common_id)
+            if event is None:
+                event = threading.Event()
+                fetch_events[common_id] = event
+                is_owner = True
+            else:
+                is_owner = False
+
+        if is_owner:
+            try:
+                fetch(repo_path)
+            finally:
+                event.set()
+            return True
+
+        event.wait()
+        return False
 
     def _process_repo(repo_path, root, progress):
         root_name = root["name"]
         author_emails = root.get("authorEmails", [])
         project_name = _format_project_name(root_name, root["path"], repo_path)
         relative_path = get_repo_relative_path(repo_path, root)
+        common_dir_identity = _safe_common_dir_identity(repo_path)
+        main_worktree = is_main_worktree(repo_path)
         progress.update(relative_path, "fetching")
         try:
-            fetch(repo_path)
+            _fetch_shared_once(repo_path, common_dir_identity)
         except GitCommandError as error:
             with warning_lock:
                 fetch_warnings.append({
@@ -141,7 +177,19 @@ def collect_missed_days(config, days, today=None):
         progress.complete_one()
         if not commit_dates:
             return None
-        return project_name, commit_dates
+        normalized_emails = frozenset(
+            email.strip().casefold() for email in author_emails if email.strip()
+        )
+        return (
+            project_name,
+            commit_dates,
+            common_dir_identity,
+            main_worktree,
+            root_name,
+            relative_path,
+            repo_path,
+            normalized_emails,
+        )
 
     results = run_parallel_over_repos(config, _process_repo)
     report_errors = []
@@ -158,7 +206,39 @@ def collect_missed_days(config, days, today=None):
             "message": f"리포트 확인 실패: {error}",
         })
 
-    for project_name, commit_dates in results:
+    ordered_results = sorted(
+        results,
+        key=lambda item: (not item[3], item[4], item[5]),
+    )
+    covered_emails_by_common_dir = {}
+    for (
+        project_name,
+        commit_dates,
+        common_dir_identity,
+        _main_worktree,
+        _root_name,
+        _relative_path,
+        repo_path,
+        normalized_emails,
+    ) in ordered_results:
+        covered = covered_emails_by_common_dir.setdefault(
+            common_dir_identity,
+            set(),
+        )
+        uncovered = normalized_emails - covered
+        if not uncovered:
+            continue
+        if uncovered != normalized_emails:
+            commit_dates = get_commit_dates_by_author(
+                repo_path,
+                sorted(uncovered),
+                start_date.isoformat(),
+                end_date.isoformat(),
+            )
+            if not commit_dates:
+                covered.update(uncovered)
+                continue
+        covered.update(uncovered)
         for date_str, commit_count in commit_dates.items():
             entry = activity_by_date.setdefault(date_str, {
                 "date": date_str,

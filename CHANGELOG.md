@@ -4,6 +4,13 @@ All notable changes to Daily Code Learn are documented here.
 
 ## Unreleased
 
+### Changed
+
+- Exclude `refs/notes/*` in addition to `refs/stash` from commit history and missed-day collection, and deduplicate commit collection and `git fetch` across linked worktrees sharing a common Git directory while keeping working-tree changes per worktree.
+- Isolate unreadable subdirectory errors during `scan_repos` so healthy sibling repositories in the same root are still discovered and stop descending past `maxDepth`.
+- Strip Telegram environment variables from Git child processes, pass `stdin=DEVNULL` to Git commands, read NUL-delimited Git metadata in binary mode to preserve `\r` in filenames, and keep path-exclusion checks active while streaming Git diffs to prevent file-to-directory typechange leaks.
+- Validate explicit `--notify` Telegram configuration even when a run has no repository activity, and add an explicit data-boundary rule against prompt injection in `/analyze` / `$analyze` skills.
+
 ## v0.3.0 - 2026-10-02
 
 ### Changed

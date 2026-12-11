@@ -11,10 +11,11 @@ no third-party runtime dependencies.
 git clone https://github.com/gonasooc/daily-code-learn-oss.git
 cd daily-code-learn-oss
 python3 generate.py --init
+# Edit config/profiles.json for your own workspace paths and author values.
 python3 generate.py --doctor
 ```
 
-Edit `config/profiles.json` for your own workspace before generating reports.
+Ensure `config/profiles.json` has your real `roots[].path`, `authorNames`, and `authorEmails` before running `--doctor` or generating reports.
 
 ## Development
 
