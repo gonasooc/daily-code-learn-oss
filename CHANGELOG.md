@@ -4,6 +4,8 @@ All notable changes to Daily Code Learn are documented here.
 
 ## Unreleased
 
+## v0.4.0 - 2026-12-11
+
 ### Changed
 
 - Exclude `refs/notes/*` in addition to `refs/stash` from commit history and missed-day collection, and deduplicate commit collection and `git fetch` across linked worktrees sharing a common Git directory while keeping working-tree changes per worktree.
@@ -13,7 +15,7 @@ All notable changes to Daily Code Learn are documented here.
 - Add `--no-fetch` for offline/local-only collection and reuse the initial fetch when generating a report selected from `--check-missed`.
 - Support `~` path expansion in `roots[].path` and `outputDir`, parse quoted values and `export ` prefixes in `.env`, create `profiles.json` exclusively during `--init`, and validate only Telegram config for standalone `lib/notifier.py` delivery.
 - Add multi-part send pacing and bounded HTTP 429 `retry_after` retries to Telegram delivery, support `*` bullets, indented code fences, trailing `<summary>` text, and unescaped renderer headings in Telegram HTML conversion.
-- Mark historical reports clearly when working-tree changes are not collected, share one report identity marker definition across modules, allow ZWJ emoji sequences (`U+200D`), handle oversized JSON integers safely, and generalize `prompts/analyze.md`.
+- Mark historical reports clearly when working-tree changes are not collected (including labeling the checked-out branch as current), share one report identity marker definition across modules, allow ZWJ emoji sequences (`U+200D`), handle oversized JSON integers safely, generalize `prompts/analyze.md`, and add CLI subprocess E2E tests.
 
 ## v0.3.0 - 2026-10-02
 
