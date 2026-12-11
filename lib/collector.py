@@ -70,7 +70,12 @@ def _truncate_diff(diff, max_lines):
     return "\n".join(truncated), True, omitted
 
 
-def collect_reports(config, target_date, include_current_changes=None):
+def collect_reports(
+    config,
+    target_date,
+    include_current_changes=None,
+    skip_fetch=False,
+):
     """모든 root를 순회하며 리포트 데이터를 병렬로 수집한다."""
     excludes = config.get("exclude", [])
     report_options = _get_report_options(config)
@@ -122,17 +127,18 @@ def collect_reports(config, target_date, include_current_changes=None):
         common_dir_identity = _safe_common_dir_identity(repo_path)
         main_worktree = is_main_worktree(repo_path)
 
-        progress.update(relative_path, "fetching")
-        try:
-            _fetch_shared_once(repo_path, common_dir_identity)
-        except GitCommandError as error:
-            with warning_lock:
-                fetch_warnings.append({
-                    "repo_path": repo_path,
-                    "repo_relative_path": relative_path,
-                    "root_name": root_name,
-                    "message": str(error),
-                })
+        if not skip_fetch:
+            progress.update(relative_path, "fetching")
+            try:
+                _fetch_shared_once(repo_path, common_dir_identity)
+            except GitCommandError as error:
+                with warning_lock:
+                    fetch_warnings.append({
+                        "repo_path": repo_path,
+                        "repo_relative_path": relative_path,
+                        "root_name": root_name,
+                        "message": str(error),
+                    })
 
         progress.update(relative_path, "collecting")
         branch = get_current_branch(repo_path)

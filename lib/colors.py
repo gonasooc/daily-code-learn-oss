@@ -22,10 +22,14 @@ _VISIBLE_CONTROL_ESCAPES = {
 
 
 def _is_unsafe_unicode_format(code_point):
-    """Return whether an invisible Unicode control can spoof displayed text."""
+    """Return whether an invisible Unicode control can spoof displayed text.
+
+    U+200D (ZERO WIDTH JOINER) is allowed so compound emoji sequences such as
+    ``🧑‍💻`` stay readable in commit subjects and reports.
+    """
     return (
         code_point == 0x061C
-        or 0x200B <= code_point <= 0x200F
+        or (0x200B <= code_point <= 0x200F and code_point != 0x200D)
         or 0x2028 <= code_point <= 0x202E
         or 0x2060 <= code_point <= 0x206F
         or code_point == 0xFEFF

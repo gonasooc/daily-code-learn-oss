@@ -843,6 +843,101 @@ class ConfigCliTests(unittest.TestCase):
                 self.assertEqual(context.exception.code, 2)
                 self.assertIn(expected_message, stderr.getvalue())
 
+    def test_no_fetch_flag_and_utility_mutual_exclusion(self):
+        self.assertTrue(config.parse_args(["--no-fetch"]).no_fetch)
+        self.assertFalse(config.parse_args([]).no_fetch)
+        stderr = io.StringIO()
+        with self.assertRaises(SystemExit) as context, redirect_stderr(stderr):
+            config.parse_args(["--doctor", "--no-fetch"])
+        self.assertEqual(context.exception.code, 2)
+
+    def test_load_env_handles_export_prefix_and_quoted_values(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            env_path = os.path.join(tmp_dir, ".env")
+            with open(env_path, "w", encoding="utf-8") as file:
+                file.write(
+                    'export TELEGRAM_BOT_TOKEN="quoted-token"\n'
+                    "TELEGRAM_CHAT_ID='99999'\n"
+                )
+            os.chmod(env_path, 0o600)
+
+            with patch.object(config, "PROJECT_ROOT", tmp_dir), \
+                    patch.dict(os.environ, {}, clear=True):
+                config._load_env()
+                self.assertEqual(os.environ["TELEGRAM_BOT_TOKEN"], "quoted-token")
+                self.assertEqual(os.environ["TELEGRAM_CHAT_ID"], "99999")
+
+    def test_tilde_paths_are_expanded_in_validation_and_load_config(self):
+        with tempfile.TemporaryDirectory() as fake_home:
+            repos_dir = os.path.join(fake_home, "repos")
+            os.makedirs(repos_dir)
+            config_path = os.path.join(fake_home, "profiles.json")
+            raw_config = self._valid_config("~/repos", "~/reports")
+            with open(config_path, "w", encoding="utf-8") as file:
+                json.dump(raw_config, file)
+
+            with patch.dict(os.environ, {"HOME": fake_home}, clear=False), \
+                    patch.object(config, "CONFIG_PATH", config_path), \
+                    patch.object(config, "_load_env"):
+                self.assertEqual(config.validate_config(raw_config), [])
+                loaded = config.load_config()
+
+            self.assertEqual(loaded["roots"][0]["path"], repos_dir)
+            self.assertEqual(
+                loaded["outputDir"],
+                os.path.join(fake_home, "reports"),
+            )
+
+    def test_load_telegram_config_ignores_missing_workspace_roots(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            config_path = os.path.join(tmp_dir, "profiles.json")
+            with open(config_path, "w", encoding="utf-8") as file:
+                json.dump({
+                    "roots": [{
+                        "name": "offline-drive",
+                        "path": os.path.join(tmp_dir, "unmounted"),
+                        "authorNames": ["Tester"],
+                        "authorEmails": ["tester@example.com"],
+                    }],
+                    "telegram": {"enabled": True, "bot_token": "stale"},
+                }, file)
+
+            with patch.object(config, "CONFIG_PATH", config_path), \
+                    patch.object(config, "_load_env"), \
+                    patch.dict(
+                        os.environ,
+                        {
+                            "TELEGRAM_BOT_TOKEN": "env-token",
+                            "TELEGRAM_CHAT_ID": "env-chat",
+                        },
+                        clear=True,
+                    ):
+                telegram = config.load_telegram_config()
+
+            self.assertEqual(telegram, {
+                "enabled": True,
+                "bot_token": "env-token",
+                "chat_id": "env-chat",
+            })
+
+    def test_oversized_json_integer_reports_config_error_without_traceback(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            config_path = os.path.join(tmp_dir, "profiles.json")
+            with open(config_path, "w", encoding="utf-8") as file:
+                file.write('{"big": ' + ("9" * 5000) + "}")
+
+            with self.assertRaises(config.ConfigError):
+                config._read_config_file(config_path)
+
+    def test_invalid_date_error_escapes_terminal_controls(self):
+        stderr = io.StringIO()
+        with self.assertRaises(SystemExit) as context, redirect_stderr(stderr):
+            config.parse_args(["--date", "bad\x1b[31mdate"])
+
+        self.assertEqual(context.exception.code, 2)
+        self.assertNotIn("\x1b", stderr.getvalue())
+        self.assertIn(r"bad\x1b[31mdate", stderr.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

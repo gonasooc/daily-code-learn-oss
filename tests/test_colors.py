@@ -71,6 +71,15 @@ class ColorTests(unittest.TestCase):
             "line\n\tvalue" + r"\x1b\r\u2066",
         )
 
+    def test_zwj_emoji_sequence_is_preserved_while_bidi_controls_are_escaped(self):
+        value = "feat: \U0001f9d1\u200d\U0001f4bb ship \u202espoof\u200b"
+
+        sanitized = colors.safe_terminal_text(value)
+
+        self.assertIn("\U0001f9d1\u200d\U0001f4bb", sanitized)
+        self.assertIn(r"\u202e", sanitized)
+        self.assertIn(r"\u200b", sanitized)
+
 
 if __name__ == "__main__":
     unittest.main()

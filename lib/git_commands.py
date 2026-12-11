@@ -482,32 +482,6 @@ def _safe_changed_path_groups(
     return _SafePathGroups(safe_groups, blocked_paths=blocked_paths)
 
 
-def _safe_changed_paths(
-    repo_path,
-    metadata_args,
-    excludes,
-    include_sensitive_files,
-):
-    """Return de-duplicated safe paths for compatibility with older callers."""
-    groups = _safe_changed_path_groups(
-        repo_path,
-        metadata_args,
-        excludes,
-        include_sensitive_files,
-    )
-    if groups is None:
-        return None
-
-    safe_paths = []
-    seen_paths = set()
-    for group in groups:
-        for path in group:
-            if path not in seen_paths:
-                seen_paths.add(path)
-                safe_paths.append(path)
-    return safe_paths
-
-
 def _chunk_path_groups(path_groups):
     """Bound each pathspec argv while keeping rename/copy pairs together."""
     chunk = []

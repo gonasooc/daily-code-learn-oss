@@ -62,12 +62,16 @@ def generate_reports_for_date(
     date,
     notify_after_generate=False,
     include_current_changes=None,
+    skip_fetch=False,
 ):
     output_dir = config["outputDir"]
+    collect_kwargs = {"include_current_changes": include_current_changes}
+    if skip_fetch:
+        collect_kwargs["skip_fetch"] = True
     reports = collect_reports(
         config,
         date,
-        include_current_changes=include_current_changes,
+        **collect_kwargs,
     )
     warnings = getattr(reports, "warnings", [])
     errors = getattr(reports, "errors", [])
@@ -180,8 +184,11 @@ def main():
 
     config = load_config()
 
+    skip_fetch = getattr(args, "no_fetch", False)
+
     if args.check_missed:
-        result = collect_missed_days(config, args.days)
+        missed_kwargs = {"skip_fetch": True} if skip_fetch else {}
+        result = collect_missed_days(config, args.days, **missed_kwargs)
         scan_warnings = result.get("warnings", [])
         scan_errors = result.get("errors", [])
         _print_collection_issues(scan_warnings, scan_errors, config)
@@ -196,6 +203,7 @@ def main():
             selected_date,
             notify_after_generate=args.notify,
             include_current_changes=args.include_current_changes,
+            skip_fetch=True,
         )
         if exit_code == 0:
             output_dir = config["outputDir"]
@@ -206,11 +214,16 @@ def main():
             print(f"{dim('다음 단계:')} Codex/Claude로 {selected_path} 분석 진행")
         return 1 if scan_incomplete else exit_code
 
+    generate_kwargs = {
+        "notify_after_generate": args.notify,
+        "include_current_changes": args.include_current_changes,
+    }
+    if skip_fetch:
+        generate_kwargs["skip_fetch"] = True
     return generate_reports_for_date(
         config,
         args.date,
-        notify_after_generate=args.notify,
-        include_current_changes=args.include_current_changes,
+        **generate_kwargs,
     )
 
 

@@ -223,6 +223,32 @@ class MissedDaysReportDetectionTests(unittest.TestCase):
         self.assertIsNone(selected)
         self.assertIn("1부터 1 사이", stdout.getvalue())
 
+    def test_non_ascii_superscript_digit_selection_does_not_raise_value_error(self):
+        entry = {
+            "date": "2026-06-28",
+            "project_names": ["work/sample-app"],
+            "project_count": 1,
+            "commit_count": 1,
+            "has_report": False,
+        }
+        answers = iter(["²", "q"])
+        stdout = io.StringIO()
+
+        with redirect_stdout(stdout):
+            selected = pick_missed_day(
+                {
+                    "start_date": "2026-06-28",
+                    "end_date": "2026-06-28",
+                    "activity_days": [entry],
+                    "missed_days": [entry],
+                },
+                1,
+                input_func=lambda _prompt: next(answers),
+            )
+
+        self.assertIsNone(selected)
+        self.assertIn("잘못된 입력", stdout.getvalue())
+
     def test_project_names_are_safe_for_terminal_display(self):
         entry = {
             "date": "2026-06-28",

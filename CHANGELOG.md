@@ -10,6 +10,10 @@ All notable changes to Daily Code Learn are documented here.
 - Isolate unreadable subdirectory errors during `scan_repos` so healthy sibling repositories in the same root are still discovered and stop descending past `maxDepth`.
 - Strip Telegram environment variables from Git child processes, pass `stdin=DEVNULL` to Git commands, read NUL-delimited Git metadata in binary mode to preserve `\r` in filenames, and keep path-exclusion checks active while streaming Git diffs to prevent file-to-directory typechange leaks.
 - Validate explicit `--notify` Telegram configuration even when a run has no repository activity, and add an explicit data-boundary rule against prompt injection in `/analyze` / `$analyze` skills.
+- Add `--no-fetch` for offline/local-only collection and reuse the initial fetch when generating a report selected from `--check-missed`.
+- Support `~` path expansion in `roots[].path` and `outputDir`, parse quoted values and `export ` prefixes in `.env`, create `profiles.json` exclusively during `--init`, and validate only Telegram config for standalone `lib/notifier.py` delivery.
+- Add multi-part send pacing and bounded HTTP 429 `retry_after` retries to Telegram delivery, support `*` bullets, indented code fences, trailing `<summary>` text, and unescaped renderer headings in Telegram HTML conversion.
+- Mark historical reports clearly when working-tree changes are not collected, share one report identity marker definition across modules, allow ZWJ emoji sequences (`U+200D`), handle oversized JSON integers safely, and generalize `prompts/analyze.md`.
 
 ## v0.3.0 - 2026-10-02
 

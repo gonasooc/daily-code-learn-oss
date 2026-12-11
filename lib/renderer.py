@@ -1,5 +1,6 @@
 import fcntl
 import hashlib
+import logging
 import os
 import re
 import secrets
@@ -9,7 +10,12 @@ from contextlib import contextmanager
 from lib.colors import safe_multiline_text, safe_terminal_text
 
 
+logger = logging.getLogger(__name__)
 MAX_READABLE_FILENAME_LENGTH = 160
+REPORT_IDENTITY_MARKER_PREFIX = "<!-- daily-code-learn-report:v1:"
+REPORT_IDENTITY_MARKER_RE = re.compile(
+    r"<!-- daily-code-learn-report:v1:[0-9a-f]{64} -->"
+)
 
 
 class WrittenReportPath(str):
@@ -100,7 +106,7 @@ def render_markdown(report, date):
 
     lines.append(f"# {date} - {_escape_markdown_text(display_name)}")
     lines.append(
-        f"<!-- daily-code-learn-report:v1:{_report_identity_digest(report)} -->"
+        f"{REPORT_IDENTITY_MARKER_PREFIX}{_report_identity_digest(report)} -->"
     )
     lines.append("")
 
@@ -188,9 +194,12 @@ def _append_work_summary(lines, report):
     lines.append("## 작업 요약")
     lines.append(f"- 커밋: {len(commits)}건")
     lines.append(f"- 커밋 변경량: {commit_files} files (+{insertions} -{deletions})")
-    lines.append(f"- Staged: {len(staged_files)} files")
-    lines.append(f"- Unstaged: {len(unstaged_files)} files")
-    lines.append(f"- Untracked: {len(untracked_files)} files")
+    if report.get("includes_current_changes", True):
+        lines.append(f"- Staged: {len(staged_files)} files")
+        lines.append(f"- Unstaged: {len(unstaged_files)} files")
+        lines.append(f"- Untracked: {len(untracked_files)} files")
+    else:
+        lines.append("- 현재 작업 트리 변경: 미포함 (과거 날짜 기준)")
     lines.append("")
 
 
@@ -316,7 +325,14 @@ def write_report(report, date, output_dir):
                 )
                 if previous_name is not None:
                     os.unlink(previous_name, dir_fd=directory_fd)
-                    os.fsync(directory_fd)
+                    try:
+                        os.fsync(directory_fd)
+                    except OSError as error:
+                        logger.warning(
+                            "published report cleanup fsync failed for %s: %s",
+                            safe_terminal_text(file_path),
+                            safe_terminal_text(error),
+                        )
                 directory_info = os.fstat(directory_fd)
                 directory_identity = (
                     directory_info.st_dev,

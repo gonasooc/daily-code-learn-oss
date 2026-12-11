@@ -236,8 +236,8 @@ class NotifierFailureTests(unittest.TestCase):
         stdout = io.StringIO()
 
         with patch(
-            "lib.config.load_config",
-            return_value={"telegram": {"enabled": False}},
+            "lib.config.load_telegram_config",
+            return_value={"enabled": False},
         ), redirect_stdout(stdout):
             result = notifier.notify_file("report.md", "2026-06-28")
 
@@ -673,6 +673,70 @@ class NotifierFailureTests(unittest.TestCase):
                 self.assertEqual(len(calls), 1)
             finally:
                 notifier.send_telegram_message = original
+
+    def test_markdown_conversion_supports_star_bullets_indented_fences_tables_summary_and_headings(self):
+        markdown = "\n".join([
+            r"# 2026-06-28 - work/my\_repo",
+            "<summary>diff 보기</summary> extra note",
+            "| 프로젝트 | 분류 |",
+            "| --- | --- |",
+            "| app | **핵심** |",
+            "* 첫 번째 항목",
+            "  * 중첩 항목",
+            "  ```python",
+            "  print(1 < 2)",
+            "  ```",
+        ])
+
+        html = notifier._md_to_telegram_html(markdown)
+
+        self.assertIn("<b>2026-06-28 - work/my_repo</b>", html)
+        self.assertIn("<b>diff 보기</b> extra note", html)
+        self.assertIn("<b>프로젝트 | 분류</b>", html)
+        self.assertIn("  • app | <b>핵심</b>", html)
+        self.assertIn("• 첫 번째 항목", html)
+        self.assertIn("  • 중첩 항목", html)
+        self.assertIn("<pre>\n  print(1 &lt; 2)\n</pre>", html)
+
+    def test_send_file_as_messages_retries_on_http_429_retry_after(self):
+        import urllib.error
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            file_path = os.path.join(tmp_dir, "codex-analysis.md")
+            with open(file_path, "w", encoding="utf-8") as f:
+                f.write("# Analysis\n\nhello\n")
+
+            attempts = {"count": 0}
+            sleeps = []
+
+            def flaky_send(_bot_token, _chat_id, _text):
+                attempts["count"] += 1
+                if attempts["count"] == 1:
+                    body = io.BytesIO(
+                        b'{"ok":false,"parameters":{"retry_after":2}}'
+                    )
+                    raise urllib.error.HTTPError(
+                        "https://api.telegram.org/botSECRET/sendMessage",
+                        429,
+                        "Too Many Requests",
+                        {},
+                        body,
+                    )
+                return True
+
+            with patch.object(notifier, "send_telegram_message", side_effect=flaky_send), \
+                    patch.object(notifier.time, "sleep", side_effect=sleeps.append), \
+                    redirect_stdout(io.StringIO()):
+                result = notifier.send_file_as_messages(
+                    "token",
+                    "chat",
+                    file_path,
+                    "2026-06-28",
+                )
+
+            self.assertTrue(result)
+            self.assertEqual(attempts["count"], 2)
+            self.assertEqual(sleeps, [2.0])
 
 
 if __name__ == "__main__":

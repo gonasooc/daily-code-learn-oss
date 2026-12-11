@@ -453,6 +453,37 @@ class CollectorIntegrationTests(unittest.TestCase):
             self.assertEqual(by_path["linked-app"]["commits"], [])
             self.assertEqual(by_path["linked-app"]["untracked_files"], ["wip.py"])
 
+    def test_skip_fetch_avoids_calling_git_fetch(self):
+        with tempfile.TemporaryDirectory() as root_dir:
+            repo_path = os.path.join(root_dir, "sample-app")
+            os.makedirs(repo_path)
+            subprocess.run(["git", "init"], cwd=repo_path, check=True, capture_output=True)
+            with open(os.path.join(repo_path, "draft.py"), "w", encoding="utf-8") as file:
+                file.write("print('offline')\n")
+
+            config = {
+                "roots": [{
+                    "name": "work",
+                    "path": root_dir,
+                    "authorNames": ["Tester"],
+                    "authorEmails": ["tester@example.com"],
+                }],
+                "outputDir": os.path.join(root_dir, "reports"),
+                "exclude": [],
+            }
+
+            from unittest.mock import patch
+            with patch("lib.collector.fetch") as fetch_mock:
+                reports = collect_reports(
+                    config,
+                    "2026-06-28",
+                    include_current_changes=True,
+                    skip_fetch=True,
+                )
+
+            fetch_mock.assert_not_called()
+            self.assertEqual(len(reports), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

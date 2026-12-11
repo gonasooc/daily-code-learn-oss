@@ -96,11 +96,14 @@ python3 generate.py --check-missed
 # Check the last 14 days instead of the default 30 days.
 python3 generate.py --check-missed --days 14
 
+# Skip git fetch and collect using local repository state only (offline/fast mode).
+python3 generate.py --no-fetch
+
 # Show detailed collection diagnostics, including Git failures.
 python3 generate.py --verbose
 ```
 
-`--check-missed` does more than list missing days. After you select a missed day, it immediately generates reports for that date.
+`--check-missed` does more than list missing days. After you select a missed day, it immediately generates reports for that date without running `git fetch` a second time.
 `--days` accepts values from 1 through 3650.
 
 ANSI color is enabled only for supported terminals. Define the standard
@@ -233,7 +236,7 @@ name is not sensitive can therefore bypass the baseline and requires an
 explicit project-specific exclude.
 
 Relative `roots[].path` and `outputDir` values are resolved from the process's
-current working directory.
+current working directory, and leading `~` home-directory paths are expanded.
 
 `scrum` is optional. When present, `--doctor` validates its root and output
 directory, including placeholder paths. Invalid scrum settings do not block
@@ -494,12 +497,15 @@ time; a replaced or modified artifact is refused.
 Because notification is explicitly requested, the command exits non-zero when
 Telegram is disabled, credentials are missing, or any delivery fails.
 
-The direct `lib/notifier.py` command accepts only a regular, non-symlink UTF-8
+The direct `lib/notifier.py` command validates only `.env` and the `telegram`
+section of `config/profiles.json` (so unavailable workspace roots do not block
+sending an existing analysis file), and accepts only a regular, non-symlink UTF-8
 file no larger than 8 MiB. It does not reapply the report `exclude` or
 sensitive-path filters or scan the content for secrets, so review the complete
 file before sending. The internal report identity marker is the only
 generated-report metadata omitted from Telegram messages. A conversion that
 would require more than 100 messages is rejected before any part is delivered.
+Multi-part sends include brief pacing and bounded HTTP 429 `retry_after` retries.
 
 Telegram formatting:
 

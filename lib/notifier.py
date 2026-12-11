@@ -6,6 +6,8 @@ import os
 import re
 import stat
 import sys
+import time
+import urllib.error
 import urllib.request
 
 # python3 lib/notifier.py 로 직접 실행할 때만 sys.path 보정
@@ -21,10 +23,14 @@ from lib.colors import (
     safe_terminal_text,
     yellow,
 )
+from lib.renderer import REPORT_IDENTITY_MARKER_RE
 
 MAX_MESSAGE_LENGTH = 4096
 MAX_FILE_SIZE_BYTES = 8 * 1024 * 1024
 MAX_MESSAGES_PER_FILE = 100
+CHUNK_SEND_DELAY_SECONDS = 0.05
+MAX_RATE_LIMIT_RETRIES = 2
+MAX_RETRY_AFTER_SECONDS = 60
 
 _TELEGRAM_HTML_TOKEN_RE = re.compile(
     r"</?(?:b|code|pre)>|&(?:#[0-9]+|#x[0-9A-Fa-f]+|[A-Za-z][A-Za-z0-9]+);|.",
@@ -80,6 +86,11 @@ def _convert_inline_md(escaped_line):
     return "".join(result)
 
 
+def _unescape_heading_markdown(text):
+    """Unescape backslash-escaped punctuation written by renderer headings."""
+    return re.sub(r"\\([`*_\[\]<>#\\])", r"\1", text)
+
+
 def _md_to_telegram_html(md_text):
     """마크다운을 텔레그램 호환 HTML로 변환"""
     lines = md_text.split("\n")
@@ -96,13 +107,10 @@ def _md_to_telegram_html(md_text):
                 result.append(_escape_html(line))
             continue
 
-        if re.fullmatch(
-            r"<!-- daily-code-learn-report:v1:[0-9a-f]{64} -->",
-            line.strip(),
-        ):
+        if REPORT_IDENTITY_MARKER_RE.fullmatch(line.strip()):
             continue
 
-        fence_match = re.match(r"^(`{3,})([^`]*)$", line)
+        fence_match = re.match(r"^\s*(`{3,})([^`]*)$", line)
         if fence_match:
             code_fence = fence_match.group(1)
             in_table = False
@@ -113,10 +121,14 @@ def _md_to_telegram_html(md_text):
         if line.strip() in ("<details>", "</details>"):
             in_table = False
             continue
-        m = re.match(r"<summary>(.*?)</summary>", line.strip())
+        m = re.match(r"<summary>(.*?)</summary>(.*)", line.strip())
         if m:
             in_table = False
-            result.append(f"<b>{_escape_html(m.group(1))}</b>")
+            summary_html = f"<b>{_escape_html(m.group(1))}</b>"
+            trailing = m.group(2).strip()
+            if trailing:
+                summary_html += " " + _convert_inline_md(_escape_html(trailing))
+            result.append(summary_html)
             continue
 
         # 수평선 → 구분선
@@ -148,7 +160,8 @@ def _md_to_telegram_html(md_text):
         # 제목 → 볼드 (h1~h6)
         m = re.match(r"^(#{1,6})\s+(.*)", line)
         if m:
-            result.append(f"<b>{_convert_inline_md(_escape_html(m.group(2)))}</b>")
+            heading_text = _unescape_heading_markdown(m.group(2))
+            result.append(f"<b>{_convert_inline_md(_escape_html(heading_text))}</b>")
             continue
 
         # 블록인용 → 인용 표시
@@ -157,8 +170,8 @@ def _md_to_telegram_html(md_text):
             result.append(f"  ▎ {_convert_inline_md(_escape_html(m.group(1)))}")
             continue
 
-        # 리스트 → 불릿
-        m = re.match(r"^(\s*)-\s+(.*)", line)
+        # 리스트 → 불릿 (- 및 * 모두 지원)
+        m = re.match(r"^(\s*)[-*]\s+(.*)", line)
         if m:
             indent = "  " * (len(m.group(1)) // 2)
             result.append(f"{indent}• {_convert_inline_md(_escape_html(m.group(2)))}")
@@ -217,6 +230,42 @@ def _transport_error_label(error):
     if isinstance(code, int):
         return f"{error_name} (HTTP {code})"
     return error_name
+
+
+def _extract_retry_after_seconds(error):
+    """Extract a bounded Telegram HTTP 429 retry_after delay if present."""
+    if getattr(error, "code", None) != 429:
+        return None
+    headers = getattr(error, "headers", None)
+    if headers is not None:
+        header_value = headers.get("Retry-After")
+        if header_value is not None:
+            try:
+                delay = float(header_value)
+                if delay >= 0:
+                    return min(delay, MAX_RETRY_AFTER_SECONDS)
+            except (TypeError, ValueError):
+                pass
+    read_fn = getattr(error, "read", None)
+    if callable(read_fn):
+        try:
+            body = read_fn()
+            if isinstance(body, bytes):
+                body = body.decode("utf-8", errors="replace")
+            payload = json.loads(body)
+            retry_after = payload.get("parameters", {}).get("retry_after")
+            if isinstance(retry_after, (int, float)) and retry_after >= 0:
+                return min(float(retry_after), MAX_RETRY_AFTER_SECONDS)
+        except (OSError, TypeError, ValueError, json.JSONDecodeError, AttributeError):
+            pass
+        finally:
+            close_fn = getattr(error, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except OSError:
+                    pass
+    return 1.0
 
 
 def split_message(text, max_length=MAX_MESSAGE_LENGTH):
@@ -392,20 +441,31 @@ def send_file_as_messages(
         ))
         return False
 
+    total_chunks = len(chunks)
     for i, chunk in enumerate(chunks):
-        try:
-            sent = send_telegram_message(bot_token, chat_id, chunk)
-        except Exception as e:
-            error_label = _transport_error_label(e)
-            print(red(
-                f"  [텔레그램] 전송 실패: {safe_terminal_text(file_name)} "
-                f"(파트 {i + 1}) - {safe_terminal_text(error_label)}"
-            ))
-            return False
+        if i > 0 and CHUNK_SEND_DELAY_SECONDS > 0:
+            time.sleep(CHUNK_SEND_DELAY_SECONDS)
+        attempts = 0
+        while True:
+            try:
+                sent = send_telegram_message(bot_token, chat_id, chunk)
+                break
+            except Exception as e:
+                retry_after = _extract_retry_after_seconds(e)
+                if retry_after is not None and attempts < MAX_RATE_LIMIT_RETRIES:
+                    attempts += 1
+                    time.sleep(retry_after)
+                    continue
+                error_label = _transport_error_label(e)
+                print(red(
+                    f"  [텔레그램] 전송 실패: {safe_terminal_text(file_name)} "
+                    f"(파트 {i + 1}/{total_chunks}) - {safe_terminal_text(error_label)}"
+                ))
+                return False
         if not sent:
             print(red(
                 f"  [텔레그램] 전송 실패: {safe_terminal_text(file_name)} "
-                f"(파트 {i + 1})"
+                f"(파트 {i + 1}/{total_chunks})"
             ))
             return False
 
@@ -566,10 +626,9 @@ def notify(config, date, output_dir, file_paths=None):
 
 def notify_file(file_path, date):
     """단일 파일을 텔레그램으로 전송 (스킬에서 호출용)"""
-    from lib.config import load_config
+    from lib.config import load_telegram_config
 
-    config = load_config()
-    telegram = config.get("telegram", {})
+    telegram = load_telegram_config()
     if not telegram.get("enabled", False):
         print(dim("[텔레그램] 비활성화 상태입니다."))
         return False

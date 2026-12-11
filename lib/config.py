@@ -2,6 +2,7 @@ import argparse
 import json
 import os
 import re
+import secrets
 import shutil
 import stat
 import subprocess
@@ -62,7 +63,15 @@ def _load_env():
                     continue
                 key, _, value = line.partition("=")
                 key = key.strip()
+                if key.startswith("export "):
+                    key = key[len("export "):].strip()
                 value = value.strip()
+                if (
+                    len(value) >= 2
+                    and value[0] == value[-1]
+                    and value[0] in {"'", '"'}
+                ):
+                    value = value[1:-1]
                 if key:
                     os.environ.setdefault(key, value)
     except ConfigError:
@@ -82,6 +91,10 @@ class ConfigError(Exception):
     """설정 파일을 읽을 수 없을 때 발생하는 사용자 표시용 오류."""
 
 
+def _expand_path(path):
+    return os.path.expanduser(path)
+
+
 def _read_config_file(config_path):
     try:
         with open(config_path, "r", encoding="utf-8") as f:
@@ -91,13 +104,13 @@ def _read_config_file(config_path):
             f"설정 JSON 파싱 실패: {e.msg} "
             f"(라인 {e.lineno}, 열 {e.colno})"
         ) from e
-    except (OSError, UnicodeError) as e:
+    except (OSError, UnicodeError, ValueError) as e:
         raise ConfigError(f"설정 파일 읽기 실패: {config_path}: {e}") from e
 
 
 def _output_dir_error(output_dir, field_name="outputDir"):
     """outputDir에 필요한 읽기·쓰기·탐색 권한이 없으면 오류를 반환한다."""
-    absolute_path = os.path.abspath(output_dir)
+    absolute_path = os.path.abspath(_expand_path(output_dir))
 
     if os.path.exists(absolute_path):
         if not os.path.isdir(absolute_path):
@@ -210,15 +223,18 @@ def validate_config(config):
                 seen_names.add(label)
 
             root_path = root.get("path")
+            expanded_root_path = (
+                _expand_path(root_path) if isinstance(root_path, str) else root_path
+            )
             if not isinstance(root_path, str) or not root_path.strip():
                 errors.append(f"[{label}] path는 비어 있지 않은 문자열이어야 합니다.")
-            elif not os.path.isdir(root_path):
+            elif not os.path.isdir(expanded_root_path):
                 errors.append(f"[{label}] root 경로 없음: {root_path}")
             else:
                 try:
-                    root_identity = get_path_identity(root_path)
+                    root_identity = get_path_identity(expanded_root_path)
                     ancestor_identities = get_directory_ancestor_identities(
-                        root_path
+                        expanded_root_path
                     )
                 except OSError as error:
                     errors.append(
@@ -335,8 +351,51 @@ def init_config():
         return 1
 
     try:
-        os.makedirs(os.path.dirname(config_path), exist_ok=True)
-        shutil.copyfile(example_path, config_path)
+        config_dir = os.path.dirname(config_path)
+        os.makedirs(config_dir, exist_ok=True)
+        tmp_path = os.path.join(
+            config_dir,
+            f".profiles-{secrets.token_hex(8)}.tmp",
+        )
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0)
+        file_descriptor = os.open(tmp_path, flags, 0o600)
+        os.close(file_descriptor)
+        try:
+            shutil.copyfile(example_path, tmp_path)
+            try:
+                os.link(tmp_path, config_path)
+            except FileExistsError:
+                print(yellow(
+                    "이미 설정 파일이 있습니다: " + safe_terminal_text(config_path)
+                ))
+                print(dim("기존 설정을 덮어쓰지 않았습니다."))
+                return 0
+            except OSError:
+                # Fallback for filesystems without hard links while keeping exclusive create.
+                exclusive_fd = os.open(config_path, flags, 0o600)
+                try:
+                    with open(tmp_path, "rb") as src, os.fdopen(exclusive_fd, "wb") as dst:
+                        exclusive_fd = None
+                        shutil.copyfileobj(src, dst)
+                except OSError:
+                    if exclusive_fd is not None:
+                        os.close(exclusive_fd)
+                    try:
+                        os.unlink(config_path)
+                    except OSError:
+                        pass
+                    raise
+        finally:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+    except FileExistsError:
+        print(yellow(
+            "이미 설정 파일이 있습니다: " + safe_terminal_text(config_path)
+        ))
+        print(dim("기존 설정을 덮어쓰지 않았습니다."))
+        return 0
     except OSError as error:
         print(red("설정 파일 생성 실패: " + safe_terminal_text(error)))
         return 1
@@ -441,19 +500,22 @@ def run_doctor():
             )
             label = safe_terminal_text(raw_label)
             root_path = root.get("path")
+            expanded_root_path = (
+                _expand_path(root_path) if isinstance(root_path, str) else root_path
+            )
             author_names = root.get("authorNames", [])
             author_emails = root.get("authorEmails", [])
             max_depth = root.get("maxDepth", 1)
 
             if (
                 isinstance(root_path, str)
-                and os.path.isdir(root_path)
+                and os.path.isdir(expanded_root_path)
                 and isinstance(max_depth, int)
                 and not isinstance(max_depth, bool)
                 and max_depth >= 1
             ):
                 try:
-                    repo_paths = scan_repos(root_path, max_depth=max_depth)
+                    repo_paths = scan_repos(expanded_root_path, max_depth=max_depth)
                 except (OSError, UnicodeError, ValueError) as error:
                     print(red(
                         f"- [{label}] 저장소 탐색 실패: "
@@ -563,6 +625,67 @@ def run_doctor():
     return 0
 
 
+def _resolve_telegram_config(config):
+    telegram = dict(config.get("telegram", {}))
+    # Runtime credentials come only from the environment. Ignore stale or
+    # accidentally persisted values from profiles.json even when env vars are
+    # missing, so the warning below cannot be followed by an unintended send.
+    telegram.pop("bot_token", None)
+    telegram.pop("chat_id", None)
+    if telegram.get("enabled", False):
+        bot_token = os.environ.get("TELEGRAM_BOT_TOKEN", "")
+        chat_id = os.environ.get("TELEGRAM_CHAT_ID", "")
+
+        if not bot_token or not chat_id:
+            print(yellow(
+                "[경고] TELEGRAM_BOT_TOKEN 또는 TELEGRAM_CHAT_ID가 "
+                "설정되지 않았습니다. 전송을 요청하면 실패합니다."
+            ))
+        else:
+            telegram["bot_token"] = bot_token
+            telegram["chat_id"] = chat_id
+
+    return telegram
+
+
+def load_telegram_config():
+    """Load only .env and the telegram section for standalone file notification."""
+    try:
+        _load_env()
+    except ConfigError as e:
+        print(red(safe_terminal_text(e)))
+        sys.exit(1)
+
+    config_path = os.path.normpath(CONFIG_PATH)
+    if not os.path.exists(config_path):
+        print(red(
+            "설정 파일이 없습니다: " + safe_terminal_text(config_path)
+        ))
+        print("다음 명령으로 예시 파일을 생성한 뒤 수정하세요:")
+        print(dim("  python3 generate.py --init"))
+        sys.exit(1)
+
+    try:
+        config = _read_config_file(config_path)
+    except ConfigError as e:
+        print(red(safe_terminal_text(e)))
+        sys.exit(1)
+
+    if not isinstance(config, dict):
+        print(red("설정의 최상위 값은 JSON 객체여야 합니다."))
+        sys.exit(1)
+
+    telegram_raw = config.get("telegram", {})
+    if not isinstance(telegram_raw, dict):
+        print(red("telegram은 JSON 객체여야 합니다."))
+        sys.exit(1)
+    if "enabled" in telegram_raw and not isinstance(telegram_raw["enabled"], bool):
+        print(red("telegram.enabled는 boolean이어야 합니다."))
+        sys.exit(1)
+
+    return _resolve_telegram_config(config)
+
+
 def load_config():
     try:
         _load_env()
@@ -596,28 +719,14 @@ def load_config():
         print(dim("  python3 generate.py --doctor 로 설정을 점검하세요."))
         sys.exit(1)
 
-    telegram = config.get("telegram", {})
-    # Runtime credentials come only from the environment. Ignore stale or
-    # accidentally persisted values from profiles.json even when env vars are
-    # missing, so the warning below cannot be followed by an unintended send.
-    telegram.pop("bot_token", None)
-    telegram.pop("chat_id", None)
-    if telegram.get("enabled", False):
-        bot_token = os.environ.get("TELEGRAM_BOT_TOKEN", "")
-        chat_id = os.environ.get("TELEGRAM_CHAT_ID", "")
+    for root in config.get("roots", []):
+        if isinstance(root, dict) and isinstance(root.get("path"), str):
+            root["path"] = _expand_path(root["path"])
 
-        if not bot_token or not chat_id:
-            print(yellow(
-                "[경고] TELEGRAM_BOT_TOKEN 또는 TELEGRAM_CHAT_ID가 "
-                "설정되지 않았습니다. 전송을 요청하면 실패합니다."
-            ))
-        else:
-            telegram["bot_token"] = bot_token
-            telegram["chat_id"] = chat_id
-
+    config["outputDir"] = _expand_path(config.get("outputDir", "./reports"))
+    telegram = _resolve_telegram_config(config)
+    if telegram.get("enabled", False) or "telegram" in config:
         config["telegram"] = telegram
-
-    config.setdefault("outputDir", "./reports")
 
     return config
 
@@ -670,6 +779,11 @@ def parse_args(argv=None):
         help=argparse.SUPPRESS,
     )
     parser.add_argument(
+        "--no-fetch",
+        action="store_true",
+        help="git fetch를 건너뛰고 로컬 저장소 상태만으로 수집",
+    )
+    parser.add_argument(
         "-v", "--verbose",
         action="store_true",
         help="디버그 로그 출력",
@@ -692,6 +806,7 @@ def parse_args(argv=None):
         or args.notify
         or args.no_notify
         or args.include_current_changes
+        or args.no_fetch
     ):
         parser.error("--init/--doctor 는 리포트 생성 옵션과 함께 사용할 수 없습니다.")
 
@@ -708,7 +823,7 @@ def parse_args(argv=None):
                 raise ValueError
         except ValueError:
             parser.error(
-                f"잘못된 날짜 형식입니다: {args.date} "
+                f"잘못된 날짜 형식입니다: {safe_terminal_text(args.date)} "
                 "(YYYY-MM-DD 형식으로 입력하세요)"
             )
     elif not args.check_missed:

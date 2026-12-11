@@ -82,6 +82,7 @@ class GenerateTests(unittest.TestCase):
             "2026-06-28",
             notify_after_generate=True,
             include_current_changes=True,
+            skip_fetch=True,
         )
         self.assertIn("reports/2026-06-28", stdout.getvalue())
 
@@ -397,6 +398,38 @@ class GenerateTests(unittest.TestCase):
             )
 
         self.assertEqual(ready_code, 0)
+
+    def test_no_fetch_option_is_forwarded_to_report_generation(self):
+        args = SimpleNamespace(
+            init=False,
+            doctor=False,
+            no_notify=False,
+            no_fetch=True,
+            verbose=False,
+            check_missed=False,
+            days=30,
+            notify=False,
+            include_current_changes=False,
+            date="2026-06-28",
+        )
+        config = {"outputDir": "./reports", "roots": []}
+
+        with patch.object(generate, "parse_args", return_value=args), \
+                patch.object(generate, "load_config", return_value=config), \
+                patch.object(
+                    generate,
+                    "generate_reports_for_date",
+                    return_value=0,
+                ) as generate_mock:
+            self.assertEqual(generate.main(), 0)
+
+        generate_mock.assert_called_once_with(
+            config,
+            "2026-06-28",
+            notify_after_generate=False,
+            include_current_changes=False,
+            skip_fetch=True,
+        )
 
     def test_runtime_filename_collision_cannot_silently_overwrite(self):
         first = _report("/workspace/first")

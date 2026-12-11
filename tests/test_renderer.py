@@ -590,6 +590,39 @@ class RendererTests(unittest.TestCase):
         self.assertIn("````diff", markdown)
         self.assertIn("\n````\n", markdown)
 
+    def test_historical_report_marks_working_tree_changes_as_not_included(self):
+        report = _base_report(includes_current_changes=False)
+
+        markdown = render_markdown(report, "2026-06-28")
+
+        self.assertIn("- 현재 작업 트리 변경: 미포함 (과거 날짜 기준)", markdown)
+        self.assertNotIn("- Staged: 0 files", markdown)
+
+    def test_cleanup_fsync_failure_after_unlink_does_not_fail_published_report(self):
+        with tempfile.TemporaryDirectory() as output_dir:
+            first_path = write_report(_base_report(), "2026-06-28", output_dir)
+            real_fsync = os.fsync
+            fsync_calls = {"count": 0}
+
+            def fail_final_cleanup_fsync(fd):
+                fsync_calls["count"] += 1
+                # Call 1: temp file fsync, 2: backup link dir fsync,
+                # 3: replace dir fsync, 4: post-unlink cleanup dir fsync
+                if fsync_calls["count"] == 4:
+                    raise OSError("transient cleanup fsync error")
+                return real_fsync(fd)
+
+            with patch.object(renderer.os, "fsync", side_effect=fail_final_cleanup_fsync):
+                second_path = write_report(
+                    _base_report(branch="release"),
+                    "2026-06-28",
+                    output_dir,
+                )
+
+            self.assertEqual(second_path, first_path)
+            with open(second_path, "r", encoding="utf-8") as file:
+                self.assertIn("`release`", file.read())
+
 
 if __name__ == "__main__":
     unittest.main()

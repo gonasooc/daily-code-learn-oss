@@ -1,5 +1,4 @@
 import os
-import re
 import stat
 import threading
 from datetime import datetime, timedelta
@@ -13,11 +12,10 @@ from lib.git_commands import (
 )
 from lib.colors import green, yellow, red, cyan, dim, bold, safe_terminal_text
 from lib.parallel import get_repo_relative_path, run_parallel_over_repos
+from lib.renderer import REPORT_IDENTITY_MARKER_RE
 
 
-_REPORT_IDENTITY_MARKER_RE = re.compile(
-    r"<!-- daily-code-learn-report:v1:[0-9a-f]{64} -->"
-)
+_REPORT_IDENTITY_MARKER_RE = REPORT_IDENTITY_MARKER_RE
 
 
 def _has_report(output_dir, date_str, on_error=None):
@@ -112,7 +110,7 @@ def _format_project_name(root_name, root_path, repo_path):
     return f"{root_name}/{relative_path}"
 
 
-def collect_missed_days(config, days, today=None):
+def collect_missed_days(config, days, today=None, skip_fetch=False):
     """최근 N일 동안 작업했지만 리포트가 없는 날짜를 수집한다."""
     today = today or datetime.now().date()
     end_date = today - timedelta(days=1)
@@ -158,17 +156,18 @@ def collect_missed_days(config, days, today=None):
         relative_path = get_repo_relative_path(repo_path, root)
         common_dir_identity = _safe_common_dir_identity(repo_path)
         main_worktree = is_main_worktree(repo_path)
-        progress.update(relative_path, "fetching")
-        try:
-            _fetch_shared_once(repo_path, common_dir_identity)
-        except GitCommandError as error:
-            with warning_lock:
-                fetch_warnings.append({
-                    "repo_path": repo_path,
-                    "repo_relative_path": relative_path,
-                    "root_name": root_name,
-                    "message": str(error),
-                })
+        if not skip_fetch:
+            progress.update(relative_path, "fetching")
+            try:
+                _fetch_shared_once(repo_path, common_dir_identity)
+            except GitCommandError as error:
+                with warning_lock:
+                    fetch_warnings.append({
+                        "repo_path": repo_path,
+                        "repo_relative_path": relative_path,
+                        "root_name": root_name,
+                        "message": str(error),
+                    })
         progress.update(relative_path, "collecting")
         commit_dates = get_commit_dates_by_author(
             repo_path, author_emails,
